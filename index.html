@@ -894,10 +894,14 @@ input:checked + .toggle-slider:before { transform: translateX(22px); background:
       <div style="font-size:13px;color:#64748b;margin-bottom:12px">
         Záloha vytvoří složku se dvěma soubory: <b>data.json</b> (metadata) a <b>fotky.json</b> (vložené fotky). Při obnově vyber tu samou složku.
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <button class="btn btn-secondary" style="flex:1;justify-content:center" onclick="exportAll()">⬇ Záloha</button>
         <button class="btn btn-ghost" style="flex:1;justify-content:center" onclick="importAll()">⬆ Obnovit zálohu</button>
       </div>
+      <div style="font-size:12px;color:#64748b;border-top:1px solid #1e293b;padding-top:10px;margin-top:2px">
+        🗜 Vložené fotky z kamery zabírají hodně místa. Komprese je zmenší na max 1200 px / WebP — bez viditelné ztráty kvality.
+      </div>
+      <button class="btn btn-ghost" style="width:100%;justify-content:center;margin-top:8px" onclick="compressAllPhotos()">🗜 Komprimovat fotky</button>
     </div>
 
     <!-- Security -->
@@ -2657,13 +2661,37 @@ async function peGenerateThumbnail(ph){
 
 function setMainPhoto(i){formPhotos=formPhotos.map((p,j)=>({...p,main:j===i}));renderFormPhotos();}
 function removeFormPhoto(i){formPhotos.splice(i,1);if(formPhotos.length&&!formPhotos.find(x=>x.main))formPhotos[0].main=true;renderFormPhotos();}
+// Zkomprimuje obrázek na max 1200px, převede na WebP quality 0.85
+// Typicky: foto z kamery 3–5 MB → 150–250 KB (10–20× méně)
+async function compressImage(src, maxDim=1200, quality=0.85){
+  return new Promise((resolve)=>{
+    const img=new Image();
+    img.onload=()=>{
+      let w=img.naturalWidth, h=img.naturalHeight;
+      if(w>maxDim||h>maxDim){
+        if(w>=h){h=Math.round(h*maxDim/w);w=maxDim;}
+        else{w=Math.round(w*maxDim/h);h=maxDim;}
+      }
+      const cv=document.createElement('canvas');
+      cv.width=w; cv.height=h;
+      cv.getContext('2d').drawImage(img,0,0,w,h);
+      const webp=cv.toDataURL('image/webp',quality);
+      resolve(webp.length<src.length?webp:src); // zachová originál pokud WebP větší
+    };
+    img.onerror=()=>resolve(src); // při chybě vrátí originál
+    img.src=src;
+  });
+}
+
 function handlePhotosUpload(e){
   const files=Array.from(e.target.files);
   let loaded=0;
   files.forEach(file=>{
     const reader=new FileReader();
     reader.onload=async ev=>{
-      const photo={src:ev.target.result, main:formPhotos.length===0, focalY:null};
+      // Auto-komprese při uploadu: foto z kamery → WebP 1200px
+      const src=await compressImage(ev.target.result);
+      const photo={src, main:formPhotos.length===0, focalY:null};
       await enrichPhotoWithFocalPoint(photo);
       formPhotos.push(photo);
       loaded++;if(loaded===files.length)renderFormPhotos();
@@ -3705,6 +3733,43 @@ Pokračovat?`)) return;
     if(e.name === 'AbortError') return;
     showToast('❌ Import selhal: ' + (e.message || e), 4000);
   }
+}
+
+// Batch komprese existujících fotek — spouští se z nastavení
+async function compressAllPhotos(){
+  const total = people.reduce((n,p)=>n+((p.photos||[]).filter(ph=>ph.src?.startsWith('data:')).length),0);
+  if(!total){showToast('Žádné vložené fotky ke komprimaci',3000);return;}
+
+  const estMB = Math.round(people.reduce((b,p)=>(p.photos||[]).reduce((b2,ph)=>b2+(ph.src?.startsWith('data:')?ph.src.length:0),b),0)/1e6);
+  if(!confirm(`Komprese ${total} fotek (aktuálně ~${estMB} MB).\nFotky budou zmenšeny na max 1200 px a převedeny do WebP.\n\nMůže trvat několik minut. Pokračovat?`))return;
+
+  let done=0, byteBefore=0, byteAfter=0, changed=0;
+
+  for(let i=0;i<people.length;i++){
+    const p=people[i];
+    if(!p.photos?.length)continue;
+    let personChanged=false;
+    for(const ph of p.photos){
+      if(!ph.src?.startsWith('data:'))continue;
+      byteBefore+=ph.src.length;
+      const compressed=await compressImage(ph.src);
+      byteAfter+=compressed.length;
+      if(compressed!==ph.src){ph.src=compressed;personChanged=true;}
+      done++;
+      if(done%20===0){
+        showToast(`⏳ Komprese: ${done}/${total} fotek…`,0);
+        await new Promise(r=>setTimeout(r,0));
+      }
+    }
+    if(personChanged)changed++;
+    // Průběžné ukládání každých 200 profilů aby se nepřišlo o práci
+    if(changed>0&&i%200===199)await saveData();
+  }
+
+  await saveData();
+  const pct=Math.round((1-byteAfter/byteBefore)*100);
+  const before=(byteBefore/1e6).toFixed(0), after=(byteAfter/1e6).toFixed(0);
+  showToast(`✓ Hotovo! ${before} MB → ${after} MB (úspora ${pct}%)`,7000);
 }
 
 // ── INIT ──
