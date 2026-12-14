@@ -741,6 +741,14 @@ input:checked + .toggle-slider:before { transform: translateX(22px); background:
       <div style="font-size:11px;color:#475569;margin-top:6px">★ = titulní fotka zobrazená v profilu nahoře</div>
     </div>
 
+    <div class="form-group">
+      <label class="form-label">🌐 Načíst z webu</label>
+      <div style="display:flex;gap:8px">
+        <input class="form-input" id="f-import-url" type="url" inputmode="url" placeholder="Vlož adresu stránky profilu" style="flex:1" autocomplete="off">
+        <button class="btn btn-secondary btn-sm" id="f-import-btn" type="button" onclick="importFromUrl()">📥 Načíst</button>
+      </div>
+      <div id="f-import-msg" style="font-size:12px;color:#64748b;margin-top:6px;min-height:16px"></div>
+    </div>
     <div class="form-group"><label class="form-label">Jméno *</label><input class="form-input" id="f-name" placeholder="Celé jméno"></div>
     <div class="form-group"><label class="form-label">Alias / Přezdívka</label><input class="form-input" id="f-alias" placeholder="Přezdívka nebo titul"></div>
     <div class="form-group">
@@ -2771,7 +2779,7 @@ function removeFormLink(i){formLinks.splice(i,1);renderFormLinks();}
 
 // ── OPEN FORMS ──
 function openNew(){
-  isNew=true;formRating=3;formPhotos=[];formLinks=[];
+  isNew=true;formRating=3;formPhotos=[];formLinks=[];_resetImportUi();
   document.getElementById('form-title').textContent='Nová osoba';
   document.getElementById('form-submit-btn').textContent='✓ Přidat osobu';
   ['name','alias','profession','country','notes'].forEach(f=>document.getElementById('f-'+f).value='');
@@ -2788,6 +2796,7 @@ function openEdit(){
   // migrate old single photo
   formPhotos=(p.photos&&p.photos.length)?[...p.photos.map(x=>({...x}))]:p.photo?[{src:p.photo,main:true}]:[];
   formLinks=(p.links&&p.links.length)?[...p.links.map(x=>({...x}))]:(p.website?[{label:'Web',url:p.website}]:[]);
+  _resetImportUi();
   document.getElementById('form-title').textContent='Upravit';
   document.getElementById('form-submit-btn').textContent='✓ Uložit změny';
   document.getElementById('f-name').value=p.name||'';
@@ -3770,6 +3779,190 @@ async function compressAllPhotos(){
   const pct=Math.round((1-byteAfter/byteBefore)*100);
   const before=(byteBefore/1e6).toFixed(0), after=(byteAfter/1e6).toFixed(0);
   showToast(`✓ Hotovo! ${before} MB → ${after} MB (úspora ${pct}%)`,7000);
+}
+
+// ── NAČTENÍ PROFILU Z WEBU ──
+// Prohlížeč nedovolí číst cizí stránky přímo (CORS) → HTML jde přes veřejnou proxy.
+// Wikipedia/Wikidata mají vlastní CORS API, tam se proxy nepoužívá.
+const IMPORT_PROXIES = [
+  u => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+  u => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(u),
+  u => 'https://r.jina.ai/' + u   // čtečka: vrací text/markdown, projde i přes část ochran
+];
+function _monthNum(w){
+  w = w.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+  if(/^cerven[ce]/.test(w)) return 7;
+  if(/^cerv(en|na)/.test(w)) return 6;
+  const k = [['led',1],['uno',2],['bre',3],['dub',4],['kve',5],['srp',8],['zar',9],['rij',10],['lis',11],['pro',12],
+             ['jan',1],['feb',2],['mar',3],['apr',4],['may',5],['jun',6],['jul',7],['aug',8],['sep',9],['oct',10],['nov',11],['dec',12]];
+  for(const [p,n] of k) if(w.startsWith(p)) return n;
+  return 0;
+}
+function _fmtDate(y,m,d){
+  y=+y; m=+m; d=+d;
+  if(y<1800||y>new Date().getFullYear()||m<1||m>12||d<1||d>31) return '';
+  return `${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+}
+// Vrátí YYYY-MM-DD nebo '' (ISO, 12. 5. 1980, 12 May 1980, May 12, 1980, 12. května 1980)
+function _parseDateText(s){
+  s = (s||'').replace(/\s+/g,' ').trim();
+  let m;
+  if(m = s.match(/(\d{4})-(\d{2})-(\d{2})/)) return _fmtDate(m[1],m[2],m[3]);
+  if(m = s.match(/(\d{1,2})\s*\.\s*(\d{1,2})\s*\.\s*(\d{4})/)) return _fmtDate(m[3],m[2],m[1]);
+  if(m = s.match(/(\d{1,2})(?:st|nd|rd|th)?\.?\s+(?:of\s+)?([A-Za-zÀ-ž]+)\.?,?\s*(\d{4})/)){
+    const mo=_monthNum(m[2]); if(mo) return _fmtDate(m[3],mo,m[1]);
+  }
+  if(m = s.match(/([A-Za-zÀ-ž]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/)){
+    const mo=_monthNum(m[1]); if(mo) return _fmtDate(m[3],mo,m[2]);
+  }
+  return '';
+}
+function _cleanTitle(t){
+  t = (t||'').split(/\s+[|–—·]\s+|\s+-\s+/)[0].replace(/\s*\([^)]*\)\s*/g,' ').replace(/\s+/g,' ').trim();
+  if(/just a moment|attention required|access denied|forbidden|captcha|are you a robot|^error\b|^40\d|^50\d/i.test(t)) return '';
+  return t.length>=2 && t.length<=80 ? t : '';
+}
+async function _wikiProfile(u){
+  const url = new URL(u); let qid = '', lang = 'en';
+  if(/(^|\.)wikidata\.org$/.test(url.hostname)){
+    const m = url.pathname.match(/\/(?:wiki|entity)\/(Q\d+)/i); if(m) qid = m[1].toUpperCase();
+  } else if(/\.wikipedia\.org$/.test(url.hostname)){
+    lang = url.hostname.split('.')[0];
+    const title = decodeURIComponent(url.pathname.replace(/^\/wiki\//,''));
+    const j = await (await fetch(`https://${lang}.wikipedia.org/w/api.php?action=query&prop=pageprops&ppprop=wikibase_item&redirects=1&titles=${encodeURIComponent(title)}&format=json&origin=*`)).json();
+    const pg = Object.values((j.query&&j.query.pages)||{})[0];
+    qid = (pg&&pg.pageprops&&pg.pageprops.wikibase_item) || '';
+  }
+  if(!qid) return null;
+  const langs = [...new Set([lang,'cs','en'])];
+  const j2 = await (await fetch(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=labels|aliases|claims&languages=${langs.join('|')}&format=json&origin=*`)).json();
+  const e = j2.entities && j2.entities[qid]; if(!e) return null;
+  const pick = o => { for(const l of langs) if(o&&o[l]) return o[l]; return null; };
+  const name = (pick(e.labels)||{}).value || '';
+  const alias = (pick(e.aliases)||[]).map(a=>a.value).filter(v=>v!==name).slice(0,3).join(', ');
+  let born = '';
+  const t = e.claims&&e.claims.P569&&e.claims.P569[0]&&e.claims.P569[0].mainsnak&&e.claims.P569[0].mainsnak.datavalue&&e.claims.P569[0].mainsnak.datavalue.value;
+  if(t&&t.time){
+    const m = t.time.match(/^\+(\d{4})-(\d{2})-(\d{2})/);
+    if(m) born = t.precision>=11 ? `${m[1]}-${m[2]}-${m[3]}` : t.precision===10 ? `${m[1]}-${m[2]}` : t.precision===9 ? m[1] : '';
+  }
+  return {name, alias, born};
+}
+async function _fetchOne(url){
+  const ctrl = new AbortController(), tm = setTimeout(()=>ctrl.abort(), 15000);
+  try{
+    const r = await fetch(url, {signal: ctrl.signal});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const h = await r.text();
+    if(h.length < 200) throw new Error('prázdná odpověď');
+    return h;
+  } finally { clearTimeout(tm); }
+}
+function _extractProfile(html){
+  if(!/<(?:html|body|h1|div|script)\b/i.test(html)){
+    const md = html.replace(/!\[[^\]]*\]\([^)]*\)/g,'').replace(/\[([^\]]*)\]\([^)]*\)/g,'$1');
+    const h = md.match(/^#\s+(.+)$/m), esc = x => x.replace(/&/g,'&amp;').replace(/</g,'&lt;');
+    html = '<h1>'+esc(h?h[1]:'')+'</h1><body>'+esc(md.replace(/[#*_`>|]/g,' '))+'</body>';
+  }
+  const doc = new DOMParser().parseFromString(html,'text/html');
+  const r = {name:'', alias:'', born:''};
+  // 1) JSON-LD (schema.org Person)
+  for(const sc of doc.querySelectorAll('script[type="application/ld+json"]')){
+    let j; try{ j = JSON.parse(sc.textContent); }catch{ continue; }
+    const stack = Array.isArray(j) ? [...j] : [j];
+    while(stack.length){
+      const o = stack.shift(); if(!o || typeof o!=='object') continue;
+      if(Array.isArray(o['@graph'])) stack.push(...o['@graph']);
+      if(o.mainEntity) stack.push(o.mainEntity);
+      if([].concat(o['@type']||[]).includes('Person')){
+        if(!r.name && o.name) r.name = String(o.name);
+        if(!r.alias && o.alternateName) r.alias = [].concat(o.alternateName).slice(0,3).join(', ');
+        if(!r.born && o.birthDate){
+          const b = String(o.birthDate);
+          r.born = _parseDateText(b) || (b.match(/^\d{4}(-\d{2})?$/)||[''])[0];
+        }
+      }
+    }
+  }
+  // 2) mikroformát / itemprop (Wikipedia .bday apod.)
+  if(!r.born){
+    const b = doc.querySelector('.bday,[itemprop="birthDate"]');
+    if(b) r.born = _parseDateText(b.getAttribute('content')||b.getAttribute('datetime')||b.textContent);
+  }
+  // 3) jméno: h1 → og:title → <title>
+  if(!r.name){
+    const h1 = doc.querySelector('h1');
+    const og = doc.querySelector('meta[property="og:title"]');
+    r.name = _cleanTitle(h1&&h1.textContent) || _cleanTitle(og&&og.getAttribute('content')) || _cleanTitle(doc.title);
+  }
+  // 4) textové popisky (Born:, Narozen:, Also known as:, Přezdívka: …)
+  doc.querySelectorAll('script,style,noscript').forEach(e=>e.remove());
+  // textContent lepí bloky dohromady ("old" + "Born:") → za každý prvek přidej mezeru
+  if(doc.body) doc.body.querySelectorAll('*:not(sup):not(sub):not(b):not(i):not(em):not(strong)').forEach(e=>e.after(' '));
+  const text = (doc.body ? doc.body.textContent : '').replace(/\s+/g,' ');
+  if(!r.born){
+    for(const m of text.matchAll(/(?:\bborn\b|birth ?date|date of birth|birthday|\bdob\b|narozen[aáy]?|datum narození)\s*[:\-–]?\s*(.{0,40})/gi)){
+      const d = _parseDateText(m[1]); if(d){ r.born = d; break; }
+    }
+  }
+  if(!r.alias){
+    const m = text.match(/(?:\balso known as\b|\baka\b|a\.k\.a\.?|\baliases?\b|\bnicknames?\b|\bstage name\b|přezdívk[ay]|(?:také|též)? ?znám[ýá] jako)\s*[:\-–]?\s*([^.;|]{2,80})/i);
+    if(m){
+      const v = m[1].split(/\b(?:born|birth|height|weight|nationality|country|measurements|narozen|more info)/i)[0];
+      r.alias = v.split(/\s+[-–]\s+|[,/]/).map(x=>x.trim()).filter(x=>x && x!==r.name).slice(0,3).join(', ');
+    }
+  }
+  return r;
+}
+function _resetImportUi(){
+  const i=document.getElementById('f-import-url'), m=document.getElementById('f-import-msg');
+  if(i) i.value=''; if(m) m.textContent='';
+}
+async function importFromUrl(){
+  const inp=document.getElementById('f-import-url'), msg=document.getElementById('f-import-msg'), btn=document.getElementById('f-import-btn');
+  let u = inp.value.trim(); if(!u) return;
+  if(!/^https?:\/\//i.test(u)) u = 'https://'+u;
+  let host; try{ host = new URL(u).hostname.replace(/^www\./,''); }catch{ msg.style.color='#f87171'; msg.textContent='❌ Neplatná adresa'; return; }
+  btn.disabled = true; msg.style.color='#64748b'; msg.textContent='⏳ Načítám…';
+  try{
+    let res = null;
+    try{ res = await _wikiProfile(u); }catch{}
+    if(!res || !(res.name||res.born)){
+      let lastErr, best = null;
+      for(const mk of IMPORT_PROXIES){
+        try{
+          const x = _extractProfile(await _fetchOne(mk(u)));
+          if(x.born || x.alias){ best = x; break; }
+          if(!best && x.name) best = x;
+        }catch(e){ lastErr = e; }
+      }
+      if(!best && lastErr) throw lastErr;
+      res = best || {name:'',alias:'',born:''};
+    }
+    const filled = [];
+    const setIf = (id,v,label) => { const el=document.getElementById(id); if(v && el && !el.value.trim()){ el.value=v; filled.push(label); } };
+    setIf('f-name',res.name,'jméno'); setIf('f-alias',res.alias,'přezdívka');
+    const by=document.getElementById('f-born-y'), bm=document.getElementById('f-born-m'), bd=document.getElementById('f-born-d');
+    if(res.born && !by.value && !bm.value && !bd.value){
+      const p = parseDateParts(res.born);
+      by.value=p.y||''; bm.value=p.m||''; bd.value=p.d||'';
+      updateDatePreview('born'); filled.push('datum narození');
+    }
+    if(!formLinks.some(l=>l.url===u)){
+      formLinks.push({label: /wikipedia\.org$/.test(host)?'Wikipedia':/wikidata\.org$/.test(host)?'Wikidata':host, url:u});
+      renderFormLinks(); filled.push('odkaz');
+    }
+    const found = [res.name&&'jméno', res.alias&&'přezdívka', res.born&&'datum narození'].filter(Boolean);
+    msg.style.color = '#4ade80';
+    msg.textContent = '✓ Doplněno: ' + (filled.join(', ') || 'nic nového')
+      + (found.length ? '' : ' — na stránce se nepodařilo najít jméno ani datum')
+      + ' (vyplněná pole se nepřepisují)';
+    if(!found.length) msg.style.color = '#f59e0b';
+    inp.value = '';
+  }catch(e){
+    msg.style.color = '#f87171';
+    msg.textContent = '❌ Nepodařilo se načíst (' + (e.message||e) + '). Stránka může čtení blokovat.';
+  }finally{ btn.disabled = false; }
 }
 
 // ── INIT ──
